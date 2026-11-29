@@ -66,6 +66,7 @@ constexpr size_t kLongPressPrologueSize = 16u;
 uint8_t* g_launcher_base = nullptr;
 uintptr_t g_long_press_handler_offset = 0u;
 uint8_t g_long_press_prologue[kLongPressPrologueSize]{};
+bool g_long_press_has_completion_state = true;
 uint32_t g_repair_in_flight = 0u;
 
 void* g_original_long_press_handler = nullptr;
@@ -421,6 +422,40 @@ void HookLongPressHandler(void* closure, uint32_t trigger_mode) {
             reinterpret_cast<ContextualLongPressHandlerFn>(
                     AtomicLoad(&g_original_long_press_handler));
 
+    if (!g_long_press_has_completion_state) {
+        // 8.01.03.308+ tracks completion in LongPressDetector before calling
+        // DefaultLongPressHandler; the closure is 16 bytes [storage, owner].
+        if (closure == nullptr || (trigger_mode & 1u) == 0u) {
+            if (original != nullptr) original(closure, trigger_mode);
+            return;
+        }
+        void* closure_storage = *reinterpret_cast<void**>(closure);
+        void* closure_owner = *reinterpret_cast<void**>(
+                reinterpret_cast<uint8_t*>(closure) + 0x8u);
+        if (closure_storage != nullptr &&
+                (closure_owner == nullptr ||
+                 *reinterpret_cast<uintptr_t*>(
+                         reinterpret_cast<uint8_t*>(closure_owner) + 0x10u) ==
+                         0u ||
+                 *reinterpret_cast<uintptr_t*>(
+                         reinterpret_cast<uint8_t*>(closure_owner) + 0x28u) ==
+                         0u)) {
+            if (original != nullptr) original(closure, trigger_mode);
+            return;
+        }
+        if (HasUpwardGestureIntent()) {
+            return;
+        }
+        if (AtomicLoad(&g_contextual_search_invoke) == nullptr) {
+            Log(ANDROID_LOG_WARN,
+                "contextual-search invoke unavailable; keeping the stock route");
+            if (original != nullptr) original(closure, trigger_mode);
+            return;
+        }
+        InvokeContextualSearch(1u);
+        return;
+    }
+
     void* completion_state =
             closure == nullptr
                     ? nullptr
@@ -572,6 +607,7 @@ void InstallLauncherHook(void* app_entry_point) {
            kLongPressPrologueSize);
     g_launcher_base = base;
     g_long_press_handler_offset = profile.long_press_handler_offset;
+    g_long_press_has_completion_state = profile.long_press_has_completion_state;
 
     // Publish the invoke helper before the hook goes live, so the very first
     // long press already has a route.

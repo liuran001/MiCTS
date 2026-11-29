@@ -400,6 +400,40 @@ bool DecodeBlTarget(const ElfView& view, uintptr_t instruction_offset,
     return true;
 }
 
+bool DecodeBranchOffset(uint32_t instruction, uint32_t opcode_mask,
+                        uint32_t opcode_value, uint32_t imm_shift,
+                        uint32_t imm_bits, int64_t* byte_offset) {
+    if (byte_offset == nullptr ||
+            (instruction & opcode_mask) != opcode_value) {
+        return false;
+    }
+    const int64_t mask = (int64_t{1} << imm_bits) - 1;
+    int64_t immediate = static_cast<int64_t>(instruction >> imm_shift) & mask;
+    const int64_t sign_bit = int64_t{1} << (imm_bits - 1u);
+    if ((immediate & sign_bit) != 0) {
+        immediate -= int64_t{1} << imm_bits;
+    }
+    *byte_offset = immediate * int64_t{4};
+    return true;
+}
+
+bool DecodeLdr64AtOffset(uint32_t instruction, uint32_t expected_base,
+                         uintptr_t expected_byte_offset, uint32_t* rt) {
+    if (rt == nullptr || expected_base > 31u ||
+            (expected_byte_offset & 7u) != 0u) {
+        return false;
+    }
+    const uintptr_t scaled = expected_byte_offset >> 3u;
+    if (scaled > 0xfffu) return false;
+    const uint32_t expected = 0xf9400000u |
+            (static_cast<uint32_t>(scaled) << 10u) | (expected_base << 5u);
+    if ((instruction & 0xffffffe0u) != expected) return false;
+    const uint32_t destination = instruction & 0x1fu;
+    if (destination == 31u) return false;
+    *rt = destination;
+    return true;
+}
+
 bool DecodePltGot(const ElfView& view, uintptr_t plt_offset,
                   uintptr_t* got_offset) {
     uint32_t adrp = 0u;
@@ -581,8 +615,146 @@ bool ResolveInvoke(const ElfView& view, uintptr_t support_offset,
     return true;
 }
 
+bool MatchCompactLongPressBody(const ElfView& view, const RequiredImports& imports,
+                               uintptr_t func_offset, uintptr_t body_offset,
+                               uint32_t* closure_reg, uint32_t* trigger_reg) {
+    uint32_t w[16]{};
+    if (closure_reg == nullptr || trigger_reg == nullptr ||
+            !Contains(view, body_offset, sizeof(w), PF_R | PF_X)) {
+        return false;
+    }
+    memcpy(w, view.base + body_offset, sizeof(w));
+
+    // +0x00: ldr xS, [xClos] ; +0x04: cbz xS, fallback (+0x30)
+    if ((w[0] & 0xfffffc00u) != 0xf9400000u) return false;
+    const uint32_t s_reg = w[0] & 0x1fu;
+    const uint32_t clos_reg = (w[0] >> 5u) & 0x1fu;
+    if (s_reg >= 31u || clos_reg >= 31u) return false;
+
+    int64_t cbz_storage_offset = 0;
+    if (!DecodeBranchOffset(w[1], 0xff00001fu, 0xb4000000u | s_reg, 5u, 19u,
+                            &cbz_storage_offset) ||
+            cbz_storage_offset != 0x2c) {
+        return false;
+    }
+
+    // +0x08: ldr xO, [xClos, #8] ; +0x0c: mov w1, wTrig
+    uint32_t o_reg = 0u;
+    if (!DecodeLdr64AtOffset(w[2], clos_reg, 8u, &o_reg) ||
+            (w[3] & 0xffe0ffffu) != 0x2a0003e1u) {
+        return false;
+    }
+    const uint32_t trig_reg = (w[3] >> 16u) & 0x1fu;
+    if (trig_reg >= 31u) return false;
+
+    // +0x10..+0x28: Rust FnMut::call_mut Arc payload alignment + vtable blr
+    uint32_t a_reg = 0u;
+    uint32_t f_reg = 0u;
+    if (!DecodeLdr64AtOffset(w[4], o_reg, 0x10u, &a_reg) ||
+            !DecodeLdr64AtOffset(w[5], o_reg, 0x28u, &f_reg) ||
+            w[6] != (0xd1000400u | (a_reg << 5u) | a_reg) ||
+            w[7] != (0x927cec00u | (a_reg << 5u) | a_reg) ||
+            (w[8] & 0xffe0fc00u) != 0x8b000000u) {
+        return false;
+    }
+    const uint32_t rn8 = (w[8] >> 5u) & 0x1fu;
+    const uint32_t rm8 = (w[8] >> 16u) & 0x1fu;
+    const uint32_t d_reg = w[8] & 0x1fu;
+    if (d_reg >= 31u ||
+            !((rn8 == s_reg && rm8 == a_reg) ||
+              (rn8 == a_reg && rm8 == s_reg)) ||
+            w[9] != (0x91004000u | (d_reg << 5u)) ||
+            w[10] != (0xd63f0000u | (f_reg << 5u))) {
+        return false;
+    }
+
+    // +0x2c: b epilogue ; +0x30: tbz wTrig,#0,epilogue ; +0x34: bl xiaoai
+    // +0x38: cbz x0,epilogue ; +0x3c: bl Bundle_drop
+    int64_t b_offset = 0;
+    int64_t tbz_offset = 0;
+    int64_t cbz_bundle_offset = 0;
+    if (!DecodeBranchOffset(w[11], 0xfc000000u, 0x14000000u, 0u, 26u,
+                            &b_offset)) {
+        return false;
+    }
+    const int64_t epilogue_rel = static_cast<int64_t>(0x2cu) + b_offset;
+    uintptr_t xiaoai = 0u;
+    if (epilogue_rel < 0x40 || epilogue_rel > 0x60 ||
+            !DecodeBranchOffset(w[12], 0xfff8001fu, 0x36000000u | trig_reg, 5u,
+                                14u, &tbz_offset) ||
+            static_cast<int64_t>(0x30u) + tbz_offset != epilogue_rel ||
+            !DecodeBlTarget(view, body_offset + 0x34u, &xiaoai) ||
+            xiaoai == func_offset ||
+            !DecodeBranchOffset(w[14], 0xff00001fu, 0xb4000000u, 5u, 19u,
+                                &cbz_bundle_offset) ||
+            static_cast<int64_t>(0x38u) + cbz_bundle_offset != epilogue_rel ||
+            !CallTargetsImport(view, body_offset + 0x3cu, imports.bundle_drop)) {
+        return false;
+    }
+
+    *closure_reg = clos_reg;
+    *trigger_reg = trig_reg;
+    return true;
+}
+
+// HyperOS 4 8.01.03.308+ removes the captured completion marker from
+// DefaultLongPressHandler (state transitioned in LongPressDetector instead),
+// leaving a 2-field closure [storage, owner] and gating fallback on w1 bit 0.
+bool IsLongPressCompactCandidate(const ElfView& view,
+                                 const RequiredImports& imports,
+                                 uintptr_t offset) {
+    uint32_t sub_ins = 0u;
+    uint32_t stp_ins = 0u;
+    if (!ReadInstruction(view, offset, &sub_ins) ||
+            !ReadInstruction(view, offset + 4u, &stp_ins) ||
+            (sub_ins & 0xffc003ffu) != 0xd10003ffu ||
+            (stp_ins & 0xffc07fffu) != 0xa9007bfdu) {
+        return false;
+    }
+    const uintptr_t fp_off = ((stp_ins >> 15u) & 0x7fu) * 8u;
+    uintptr_t add_fp_offset = 0u;
+    for (uintptr_t rel = 0x08u; rel <= 0x20u; rel += 4u) {
+        uint32_t ins = 0u;
+        uintptr_t imm = 0u;
+        if (!ReadInstruction(view, offset + rel, &ins)) return false;
+        if (ins == 0xd65f03c0u || (ins & 0xffc003ffu) == 0xd10003ffu) {
+            return false;
+        }
+        if (DecodeAddImmediate(ins, 29u, 31u, &imm) && imm == fp_off) {
+            add_fp_offset = offset + rel;
+            break;
+        }
+    }
+    if (add_fp_offset == 0u) return false;
+
+    for (uintptr_t body = add_fp_offset + 4u; body <= offset + 0x100u;
+         body += 4u) {
+        uint32_t ins = 0u;
+        if (!ReadInstruction(view, body, &ins)) return false;
+        if (ins == 0xd65f03c0u || (ins & 0xffc003ffu) == 0xd10003ffu) {
+            return false;
+        }
+        uint32_t clos_reg = 0u;
+        uint32_t trig_reg = 0u;
+        if (!MatchCompactLongPressBody(view, imports, offset, body, &clos_reg,
+                                       &trig_reg)) {
+            continue;
+        }
+        bool saved_clos = false;
+        bool saved_trig = false;
+        for (uintptr_t cur = add_fp_offset + 4u; cur < body; cur += 4u) {
+            uint32_t move_ins = 0u;
+            if (!ReadInstruction(view, cur, &move_ins)) return false;
+            if (move_ins == (0xaa0003e0u | clos_reg)) saved_clos = true;
+            if (move_ins == (0x2a0103e0u | trig_reg)) saved_trig = true;
+        }
+        if (saved_clos && saved_trig) return true;
+    }
+    return false;
+}
+
 bool IsLongPressCandidate(const ElfView& view, const RequiredImports& imports,
-                          uintptr_t offset) {
+                          uintptr_t offset, bool* has_completion_state) {
     uintptr_t fallback = 0u;
     uint32_t branch = 0u;
     const bool legacy =
@@ -613,16 +785,20 @@ bool IsLongPressCandidate(const ElfView& view, const RequiredImports& imports,
             ReadInstruction(view, offset + 0x138u, &branch) &&
             (branch & 0xff00001fu) == 0xb4000000u &&
             CallTargetsImport(view, offset + 0x13cu, imports.bundle_drop);
-    if (legacy) return true;
+    if (legacy) {
+        if (has_completion_state != nullptr) *has_completion_state = true;
+        return true;
+    }
 
     // Newer DefaultLongPressHandler keeps the same captured-completion
     // protocol but uses a compact frame and invokes XiaoAi before the
     // Bundle_drop fallback. Match the release store and closure dispatch as
     // one contiguous graph; this excludes unrelated FnOnce shims.
     uintptr_t xiaoai = 0u;
-    return MatchesWords(view, offset, kLongPressModernPrologue,
-                        sizeof(kLongPressModernPrologue) /
-                                sizeof(kLongPressModernPrologue[0])) &&
+    const bool modern =
+            MatchesWords(view, offset, kLongPressModernPrologue,
+                         sizeof(kLongPressModernPrologue) /
+                                 sizeof(kLongPressModernPrologue[0])) &&
             InstructionEquals(view, offset + 0x14u, 0x2a0103f3u) &&
             InstructionEquals(view, offset + 0x18u, 0xaa0003f4u) &&
             InstructionEquals(view, offset + 0x74u, 0xf9400288u) &&
@@ -645,11 +821,23 @@ bool IsLongPressCandidate(const ElfView& view, const RequiredImports& imports,
             ReadInstruction(view, offset + 0xbcu, &branch) &&
             (branch & 0xff00001fu) == 0xb4000000u &&
             CallTargetsImport(view, offset + 0xc0u, imports.bundle_drop);
+    if (modern) {
+        if (has_completion_state != nullptr) *has_completion_state = true;
+        return true;
+    }
+
+    if (IsLongPressCompactCandidate(view, imports, offset)) {
+        if (has_completion_state != nullptr) *has_completion_state = false;
+        return true;
+    }
+    return false;
 }
 
 bool ResolveLongPress(const ElfView& view, const RequiredImports& imports,
-                      uintptr_t* handler_offset, uint32_t* candidate_count) {
+                      uintptr_t* handler_offset, uint32_t* candidate_count,
+                      bool* has_completion_state) {
     uintptr_t matched = 0u;
+    bool matched_has_completion = true;
     uint32_t matches = 0u;
     for (size_t segment_index = 0u; segment_index < view.load_count;
          ++segment_index) {
@@ -661,14 +849,22 @@ bool ResolveLongPress(const ElfView& view, const RequiredImports& imports,
         const uintptr_t start = (load.start + 3u) & ~uintptr_t{3u};
         for (uintptr_t offset = start; offset <= load.end - 0x140u;
              offset += 4u) {
-            if (!IsLongPressCandidate(view, imports, offset)) continue;
+            bool candidate_has_completion = true;
+            if (!IsLongPressCandidate(view, imports, offset,
+                                      &candidate_has_completion)) {
+                continue;
+            }
             matched = offset;
+            matched_has_completion = candidate_has_completion;
             ++matches;
         }
     }
     if (candidate_count != nullptr) *candidate_count = matches;
     if (matches != 1u || handler_offset == nullptr) return false;
     *handler_offset = matched;
+    if (has_completion_state != nullptr) {
+        *has_completion_state = matched_has_completion;
+    }
     return true;
 }
 
@@ -702,13 +898,15 @@ bool ResolveContextualSearchProfile(const uint8_t* base,
     uintptr_t support = 0u;
     uintptr_t invoke = 0u;
     uintptr_t handler = 0u;
+    bool handler_has_completion_state = true;
     const bool resolved =
             ResolveSupport(view, imports, &support,
                            &local.support_candidate_count) &&
             ResolveInvoke(view, support, &invoke,
                           &local.invoke_candidate_count) &&
             ResolveLongPress(view, imports, &handler,
-                             &local.long_press_candidate_count);
+                             &local.long_press_candidate_count,
+                             &handler_has_completion_state);
     if (!resolved) {
         local.stage = ResolveStage::kRejectedContextualSearch;
         if (diagnostics != nullptr) *diagnostics = local;
@@ -718,6 +916,7 @@ bool ResolveContextualSearchProfile(const uint8_t* base,
     profile->support_offset = support;
     profile->invoke_offset = invoke;
     profile->long_press_handler_offset = handler;
+    profile->long_press_has_completion_state = handler_has_completion_state;
     local.stage = ResolveStage::kComplete;
     if (diagnostics != nullptr) *diagnostics = local;
     return true;
