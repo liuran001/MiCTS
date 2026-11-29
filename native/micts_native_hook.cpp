@@ -600,7 +600,7 @@ void InstallLauncherHook(void* app_entry_point) {
     g_launcher_base = base;
     g_long_press_handler_offset = profile.long_press_handler_offset;
     AtomicStore(&g_long_press_has_completion_state,
-                profile.long_press_has_completion_state ? 1u : 0u);
+                static_cast<uint8_t>(profile.long_press_has_completion_state ? 1u : 0u));
 
     // Publish the invoke helper before the hook goes live, so the very first
     // long press already has a route.
