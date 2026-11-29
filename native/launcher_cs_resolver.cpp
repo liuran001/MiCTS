@@ -645,7 +645,9 @@ bool MatchCompactLongPressBody(const ElfView& view, const RequiredImports& impor
         return false;
     }
     const uint32_t trig_reg = (w[3] >> 16u) & 0x1fu;
-    if (trig_reg >= 31u) return false;
+    // trigger_mode must survive the blr xF below, so it has to live in a
+    // callee-saved register (AAPCS64 x19-x28).
+    if (trig_reg < 19u || trig_reg > 28u) return false;
 
     // +0x10..+0x28: Rust FnMut::call_mut Arc payload alignment + vtable blr
     uint32_t a_reg = 0u;
@@ -665,6 +667,13 @@ bool MatchCompactLongPressBody(const ElfView& view, const RequiredImports& impor
               (rn8 == a_reg && rm8 == s_reg)) ||
             w[9] != (0x91004000u | (d_reg << 5u)) ||
             w[10] != (0xd63f0000u | (f_reg << 5u))) {
+        return false;
+    }
+    // Reject aliasing that clobbers a live operand before its last use.
+    // o_reg == f_reg and d_reg == s_reg are read-then-write and stay allowed.
+    if (clos_reg == trig_reg || s_reg == clos_reg || o_reg == s_reg ||
+            a_reg == o_reg || a_reg == s_reg || a_reg == 1u ||
+            f_reg == 1u || d_reg == 1u || f_reg == 0u) {
         return false;
     }
 
@@ -711,13 +720,16 @@ bool IsLongPressCompactCandidate(const ElfView& view,
             (stp_ins & 0xffc07fffu) != 0xa9007bfdu) {
         return false;
     }
+    if ((stp_ins & 0x00200000u) != 0u) return false;  // imm7 sign bit
     const uintptr_t fp_off = ((stp_ins >> 15u) & 0x7fu) * 8u;
     uintptr_t add_fp_offset = 0u;
     for (uintptr_t rel = 0x08u; rel <= 0x20u; rel += 4u) {
         uint32_t ins = 0u;
         uintptr_t imm = 0u;
         if (!ReadInstruction(view, offset + rel, &ins)) return false;
-        if (ins == 0xd65f03c0u || (ins & 0xffc003ffu) == 0xd10003ffu) {
+        if (ins == 0xd65f03c0u || (ins & 0xffc003ffu) == 0xd10003ffu ||
+                (ins & 0xffc003ffu) == 0xd14003ffu ||
+                (ins & 0xffc07fffu) == 0xa9807bfdu) {
             return false;
         }
         if (DecodeAddImmediate(ins, 29u, 31u, &imm) && imm == fp_off) {
@@ -731,7 +743,9 @@ bool IsLongPressCompactCandidate(const ElfView& view,
          body += 4u) {
         uint32_t ins = 0u;
         if (!ReadInstruction(view, body, &ins)) return false;
-        if (ins == 0xd65f03c0u || (ins & 0xffc003ffu) == 0xd10003ffu) {
+        if (ins == 0xd65f03c0u || (ins & 0xffc003ffu) == 0xd10003ffu ||
+                (ins & 0xffc003ffu) == 0xd14003ffu ||
+                (ins & 0xffc07fffu) == 0xa9807bfdu) {
             return false;
         }
         uint32_t clos_reg = 0u;
