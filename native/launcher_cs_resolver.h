@@ -24,6 +24,9 @@ struct ContextualSearchProfile {
     uintptr_t long_press_handler_offset;
     uintptr_t invoke_offset;
     uintptr_t support_offset;
+    // Older builds capture an Arc<AtomicBool> completion marker as the first
+    // closure field; 8.01.03.308+ tracks completion in LongPressDetector instead.
+    bool long_press_has_completion_state = true;
 };
 
 struct ResolveDiagnostics {
