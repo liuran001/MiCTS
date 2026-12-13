@@ -565,18 +565,29 @@ int PltHookRaw(void* base, const char* symbol, void* replacement,
             return kHookFailed;
         }
     }
+    // Publish the original before any slot can reach the replacement: a call
+    // that races the install must never find it missing.
+    __atomic_store_n(original, expected, __ATOMIC_RELEASE);
     size_t written = 0u;
     for (; written < slot_count; ++written) {
         if (!WritePointer(slots[written], replacement)) break;
     }
     if (written != slot_count) {
-        while (written > 0u) {
-            --written;
-            WritePointer(slots[written], expected);
+        // WritePointer can fail after its store, while restoring the page
+        // protection, so roll the failing slot back too; rewriting the
+        // original into a slot that never changed is harmless.
+        bool rolled_back = true;
+        for (size_t index = 0u; index <= written; ++index) {
+            if (!WritePointer(slots[index], expected)) rolled_back = false;
+        }
+        // A slot still pointing at the replacement needs the original to stay
+        // published; it also keeps a retry from hooking that slot twice.
+        if (rolled_back) {
+            __atomic_store_n(original, static_cast<void*>(nullptr),
+                             __ATOMIC_RELEASE);
         }
         return kHookFailed;
     }
-    *original = expected;
     return kHookSuccess;
 }
 

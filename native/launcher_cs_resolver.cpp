@@ -521,6 +521,8 @@ bool IsSupportCandidate(const ElfView& view, const RequiredImports& imports,
             !AddOverflows(first_string_page, first_string_immediate) &&
             Contains(view, first_string_page + first_string_immediate, 33u,
                      PF_R, PF_X) &&
+            memcmp(view.base + first_string_page + first_string_immediate,
+                   "android.software.contextualsearch", 33u) == 0 &&
             InstructionEquals(view, offset + 0x1cu, 0x910143e8u) &&
             InstructionEquals(view, offset + 0x20u, 0x52800422u) &&
             InstructionEquals(view, offset + 0x24u, 0x2a1f03e3u) &&
@@ -534,6 +536,8 @@ bool IsSupportCandidate(const ElfView& view, const RequiredImports& imports,
             !AddOverflows(second_string_page, second_string_immediate) &&
             Contains(view, second_string_page + second_string_immediate, 44u,
                      PF_R, PF_X) &&
+            memcmp(view.base + second_string_page + second_string_immediate,
+                   "com.google.android.feature.CONTEXTUAL_SEARCH", 44u) == 0 &&
             InstructionEquals(view, offset + 0xc0u, 0x910143e8u) &&
             InstructionEquals(view, offset + 0xc4u, 0xaa1303e0u) &&
             InstructionEquals(view, offset + 0xc8u, 0x52800582u) &&
@@ -671,7 +675,10 @@ bool MatchCompactLongPressBody(const ElfView& view, const RequiredImports& impor
     }
     // Reject aliasing that clobbers a live operand before its last use.
     // o_reg == f_reg and d_reg == s_reg are read-then-write and stay allowed.
-    if (clos_reg == trig_reg || s_reg == clos_reg || o_reg == s_reg ||
+    // wTrig is read by the mov at +0x0c and, on the cbz path, by the tbz at
+    // +0x30, so neither load ahead of those may land in it.
+    if (clos_reg == trig_reg || s_reg == trig_reg || o_reg == trig_reg ||
+            s_reg == clos_reg || o_reg == s_reg ||
             a_reg == o_reg || a_reg == s_reg || a_reg == 1u ||
             f_reg == 1u || d_reg == 1u || f_reg == 0u) {
         return false;

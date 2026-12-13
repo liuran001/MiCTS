@@ -53,4 +53,6 @@ target_link_libraries(${MICTS_NATIVE_TARGET} PRIVATE log dl)
 set_target_properties(${MICTS_NATIVE_TARGET} PROPERTIES
     CXX_EXTENSIONS OFF
     OUTPUT_NAME "${MICTS_NATIVE_TARGET}"
+    # The version script is only a linker flag; relink when it changes.
+    LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/exports-lsposed.map"
 )

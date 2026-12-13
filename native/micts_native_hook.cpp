@@ -63,11 +63,18 @@ using MotionEventFloatFn = float (*)(void*);
 // while LSPosed still believes the hook is installed. Keep what is needed to
 // notice that and redo it.
 constexpr size_t kLongPressPrologueSize = 16u;
+// Published once the first install succeeds; the offset and prologue below are
+// written before it and read only after acquiring it.
 uint8_t* g_launcher_base = nullptr;
 uintptr_t g_long_press_handler_offset = 0u;
 uint8_t g_long_press_prologue[kLongPressPrologueSize]{};
 uint8_t g_long_press_has_completion_state = 1u;
 uint32_t g_repair_in_flight = 0u;
+uint32_t g_repair_failure_logged = 0u;
+// Whether the long-press hook is live right now. The feature probe claims
+// contextual-search support only while it is: support with nothing routing it
+// is worse than the platform's own answer.
+uint32_t g_long_press_route_ready = 0u;
 
 void* g_original_long_press_handler = nullptr;
 void* g_contextual_search_invoke = nullptr;
@@ -285,14 +292,12 @@ void HookLongPressHandler(void* closure, uint32_t trigger_mode);
  * A PLT hook survives that, because it patches the GOT rather than the code, so
  * this runs from one — but the inline patch does not: the page comes back from
  * the APK with the original prologue, while LSPosed still holds a now-dangling
- * trampoline. Drop its record before hooking again.
+ * trampoline. Drop its record before hooking again. A failed attempt is
+ * retried on the next gesture rather than given up on.
  */
 void RepairLongPressHookIfLost() {
-    uint8_t* base = g_launcher_base;
-    if (base == nullptr ||
-            AtomicLoad(&g_original_long_press_handler) == nullptr) {
-        return;
-    }
+    uint8_t* base = AtomicLoad(&g_launcher_base);
+    if (base == nullptr) return;  // Never installed; nothing to repair.
     uint8_t* target = base + g_long_press_handler_offset;
     if (memcmp(target, g_long_press_prologue, kLongPressPrologueSize) != 0) {
         return;  // Still patched.
@@ -303,6 +308,7 @@ void RepairLongPressHookIfLost() {
                                      __ATOMIC_ACQUIRE)) {
         return;
     }
+    AtomicStore(&g_long_press_route_ready, uint32_t{0});
     RemoveInlineHook(target);
     AtomicStore(&g_original_long_press_handler, static_cast<void*>(nullptr));
     const bool repaired =
@@ -310,21 +316,35 @@ void RepairLongPressHookIfLost() {
                               reinterpret_cast<void*>(HookLongPressHandler),
                               &g_original_long_press_handler) == kHookSuccess &&
             AtomicLoad(&g_original_long_press_handler) != nullptr;
-    if (!repaired) {
+    if (repaired) {
+        AtomicStore(&g_long_press_route_ready, uint32_t{1});
+        AtomicStore(&g_repair_failure_logged, uint32_t{0});
+        Log(ANDROID_LOG_INFO,
+            "launcher text was remapped; long-press hook reinstalled");
+    } else {
         AtomicStore(&g_original_long_press_handler, static_cast<void*>(nullptr));
+        // Retried on every gesture: report the first failure, not each one.
+        if (__atomic_exchange_n(&g_repair_failure_logged, uint32_t{1},
+                                __ATOMIC_ACQ_REL) == 0u) {
+            Log(ANDROID_LOG_ERROR,
+                "launcher text was remapped; long-press hook could NOT be "
+                "reinstalled, will retry on the next gesture");
+        }
     }
-    __android_log_print(repaired ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kLogTag,
-                        "launcher text was remapped; long-press hook %s",
-                        repaired ? "reinstalled" : "could NOT be reinstalled");
     __atomic_store_n(&g_repair_in_flight, uint32_t{0}, __ATOMIC_RELEASE);
 }
 
 int32_t HookMotionEventGetActionMasked(void* event) {
-    RepairLongPressHookIfLost();
     auto original = reinterpret_cast<MotionEventActionFn>(
             AtomicLoad(&g_original_motion_get_action_masked));
     if (original == nullptr) return 0;
     const int32_t action = original(event);
+    // A long press always starts with a DOWN, so checking there is enough to
+    // have the hook back in place before it fires, and keeps a failing repair
+    // from being retried on every MOVE.
+    if (static_cast<uint32_t>(action & 0xff) == 0u) {
+        RepairLongPressHookIfLost();
+    }
     PublishMotionSnapshot(event, action);
     return action;
 }
@@ -364,7 +384,10 @@ NativeResult HookPackageManagerHasSystemFeature(void* package_manager,
     const bool contextual_feature =
             IsExactName(name, name_length, kPlatformContextualSearchFeature) ||
             IsExactName(name, name_length, kGoogleContextualSearchFeature);
-    if (!contextual_feature) return result;
+    if (!contextual_feature ||
+            AtomicLoad(&g_long_press_route_ready) == 0u) {
+        return result;
+    }
     if (IsNativeSuccess(result) && result.bytes[1] == uint8_t{0}) {
         // Result<bool> in a 48-byte wrapper: byte 0 is the tag, byte 1 the
         // value. Leave errors and already-true results alone.
@@ -438,13 +461,14 @@ void HookLongPressHandler(void* closure, uint32_t trigger_mode) {
         if (HasUpwardGestureIntent()) {
             return;
         }
-        if (published_invoke == nullptr) {
+        // Nothing here is committed before the invoke (the detector already
+        // finished the gesture), so a missing or declining helper can still
+        // hand the press to the stock route.
+        if (published_invoke == nullptr || !InvokeContextualSearch(1u)) {
             Log(ANDROID_LOG_WARN,
-                "contextual-search invoke unavailable; keeping the stock route");
+                "contextual search not started; keeping the stock route");
             if (original != nullptr) original(closure, trigger_mode);
-            return;
         }
-        InvokeContextualSearch(1u);
         return;
     }
 
@@ -520,7 +544,8 @@ void RestorePltHook(uint8_t* base, const char* symbol, void** original) {
 }
 
 void InstallLauncherHook(void* app_entry_point) {
-    if (AtomicLoad(&g_original_long_press_handler) != nullptr) return;
+    // Once installed, a lost hook is the repair path's job, not this one's.
+    if (AtomicLoad(&g_launcher_base) != nullptr) return;
 
     Dl_info info{};
     if (dladdr(app_entry_point, &info) == 0 || info.dli_fbase == nullptr) {
@@ -597,7 +622,6 @@ void InstallLauncherHook(void* app_entry_point) {
     // the patch is still there.
     memcpy(g_long_press_prologue, base + profile.long_press_handler_offset,
            kLongPressPrologueSize);
-    g_launcher_base = base;
     g_long_press_handler_offset = profile.long_press_handler_offset;
     AtomicStore(&g_long_press_has_completion_state,
                 static_cast<uint8_t>(profile.long_press_has_completion_state ? 1u : 0u));
@@ -620,6 +644,11 @@ void InstallLauncherHook(void* app_entry_point) {
         Log(ANDROID_LOG_ERROR, "launcher long-press inline hook failed");
         return;
     }
+
+    // Arm the repair path (it reads the prologue and offset stored above) and
+    // let the feature probe start claiming support.
+    AtomicStore(&g_launcher_base, base);
+    AtomicStore(&g_long_press_route_ready, uint32_t{1});
 
     __android_log_print(
             ANDROID_LOG_INFO, kLogTag,

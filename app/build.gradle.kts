@@ -95,8 +95,34 @@ android {
     }
 }
 
+/** Copies the native payload's Apache-2.0 licence into the APK (Apache-2.0 §4(a)). */
+abstract class NativeLicenseTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val license: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copy() {
+        val target = outputDir.file("META-INF/micts-native/LICENSE-Apache-2.0").get().asFile
+        target.parentFile.mkdirs()
+        license.get().asFile.copyTo(target, overwrite = true)
+    }
+}
+
 androidComponents {
     onVariants { variant ->
+        val nativeLicense = tasks.register<NativeLicenseTask>(
+            "bundle${variant.name.replaceFirstChar(Char::uppercaseChar)}NativeLicense"
+        ) {
+            license.set(rootProject.layout.projectDirectory.file("native/LICENSE-Apache-2.0"))
+        }
+        variant.sources.resources?.addGeneratedSourceDirectory(
+            nativeLicense, NativeLicenseTask::outputDir
+        )
+
         variant.outputs.forEach { output ->
             require(output is VariantOutputImpl)
 

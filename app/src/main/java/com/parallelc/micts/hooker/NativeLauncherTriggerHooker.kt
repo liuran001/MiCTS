@@ -36,8 +36,6 @@ object NativeLauncherTriggerHooker {
     /** Prevents a bridge-initiated request from being mistaken for a launcher request. */
     private val selfInvocation = ThreadLocal<Boolean>()
 
-    private var launcherUid: Int = -1
-    private var launcherUidResolved = false
     private val triggerExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "native-launcher-trigger").apply { isDaemon = true }
     }
@@ -85,28 +83,35 @@ object NativeLauncherTriggerHooker {
         }
     }
 
+    @SuppressLint("PrivateApi")
+    private fun systemContext(): Context? = runCatching {
+        Class.forName("android.app.ActivityThread")
+            .getDeclaredMethod("currentApplication")
+            .invoke(null) as? Context
+    }.getOrNull()
+
+    /**
+     * Asks the package manager which packages the caller runs as, rather than
+     * caching one launcher UID: that UID would only cover the user the system
+     * server resolved it for, so a launcher in a secondary user would be missed.
+     */
     private fun isLauncherCaller(uid: Int): Boolean {
-        if (launcherUidResolved) return uid == launcherUid
-        val context = runCatching {
-            Class.forName("android.app.ActivityThread")
-                .getDeclaredMethod("currentApplication")
-                .invoke(null) as? Context
-        }.getOrNull() ?: return false
-        val resolved = LAUNCHER_PACKAGES.firstNotNullOfOrNull { pkg ->
-            runCatching { context.packageManager.getPackageUid(pkg, 0) }.getOrNull()
-        } ?: return false // Not resolvable yet — retry on the next request.
-        launcherUid = resolved
-        launcherUidResolved = true
-        return uid == launcherUid
+        val context = systemContext() ?: return false
+        // Answer as the system server, not with the launcher's binder identity.
+        val token = Binder.clearCallingIdentity()
+        val packages = try {
+            context.packageManager.getPackagesForUid(uid)
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
+        return packages?.any { it in LAUNCHER_PACKAGES } == true
     }
 
     // This hook is installed only on Android 17; the system server owns VIBRATE.
     @SuppressLint("MissingPermission", "NewApi")
     private fun vibrate() {
         runCatching {
-            val context = Class.forName("android.app.ActivityThread")
-                .getDeclaredMethod("currentApplication")
-                .invoke(null) as? Context ?: return
+            val context = systemContext() ?: return
             val vibrator = context.getSystemService(Vibrator::class.java) ?: return
             if (!vibrator.hasVibrator()) return
             val attributes = AudioAttributes.Builder()
@@ -120,7 +125,7 @@ object NativeLauncherTriggerHooker {
     }
 
     /** What to do with a contextual-search request seen in the system server. */
-    private enum class Decision {
+    private enum class Action {
         /** Not ours — let the platform handle it unchanged. */
         PASS_THROUGH,
 
@@ -131,6 +136,12 @@ object NativeLauncherTriggerHooker {
         CONSUME,
     }
 
+    /** [vibrate]: play the haptic once the bridged request has gone through. */
+    private class Decision(val action: Action, val vibrate: Boolean = false)
+
+    private val PASS_THROUGH = Decision(Action.PASS_THROUGH)
+    private val CONSUME = Decision(Action.CONSUME)
+
     class StartHooker(private val methodName: String) : Hooker {
         override fun intercept(chain: Chain): Any? {
             val decision = runCatching { decide(chain) }.getOrElse { error ->
@@ -139,18 +150,21 @@ object NativeLauncherTriggerHooker {
                     "native launcher trigger gate failed; passing the request through",
                     error
                 )
-                Decision.PASS_THROUGH
+                PASS_THROUGH
             }
-            return when (decision) {
-                Decision.PASS_THROUGH -> chain.proceed()
-                Decision.BRIDGE -> CSMSHooker.withPermissionBypass { chain.proceed() }
-                Decision.CONSUME -> null
+            return when (decision.action) {
+                Action.PASS_THROUGH -> chain.proceed()
+                // A failed start throws; only a request that went through earns
+                // the haptic.
+                Action.BRIDGE -> CSMSHooker.withPermissionBypass { chain.proceed() }
+                    .also { if (decision.vibrate) vibrate() }
+                Action.CONSUME -> null
             }
         }
 
         private fun decide(chain: Chain): Decision {
-            if (selfInvocation.get() == true) return Decision.PASS_THROUGH
-            if (!isLauncherCaller(Binder.getCallingUid())) return Decision.PASS_THROUGH
+            if (selfInvocation.get() == true) return PASS_THROUGH
+            if (!isLauncherCaller(Binder.getCallingUid())) return PASS_THROUGH
 
             module!!.log(
                 Log.INFO,
@@ -169,11 +183,9 @@ object NativeLauncherTriggerHooker {
                     BuildConfig.APP_NAME,
                     "native launcher trigger is disabled; ignoring"
                 )
-                return Decision.CONSUME
+                return CONSUME
             }
-            if (prefs.getBoolean(KEY_VIBRATE, DEFAULT_CONFIG[KEY_VIBRATE] as Boolean)) {
-                vibrate()
-            }
+            val vibrate = prefs.getBoolean(KEY_VIBRATE, DEFAULT_CONFIG[KEY_VIBRATE] as Boolean)
             val selected = if (BuildConfig.APP_NAME == "VISTrigger") {
                 TriggerService.VIS.ordinal
             } else {
@@ -182,14 +194,21 @@ object NativeLauncherTriggerHooker {
                     DEFAULT_CONFIG[KEY_TRIGGER_SERVICE] as Int
                 )
             }
-            if (selected == TriggerService.CSService.ordinal) return Decision.BRIDGE
+            if (selected == TriggerService.CSService.ordinal) {
+                return Decision(Action.BRIDGE, vibrate)
+            }
 
             val entryPoint = chain.args.firstOrNull { it is Int } as? Int ?: 1
             triggerExecutor.execute {
-                // The haptic already played above; do not repeat it.
-                asSelfInvocation { triggerCircleToSearch(entryPoint, null, false) }
+                // triggerCircleToSearch plays the haptic itself, and only if the
+                // trigger succeeded.
+                asSelfInvocation {
+                    triggerCircleToSearch(
+                        entryPoint, if (vibrate) systemContext() else null, vibrate
+                    )
+                }
             }
-            return Decision.CONSUME
+            return CONSUME
         }
     }
 }
